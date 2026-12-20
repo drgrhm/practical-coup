@@ -1,0 +1,28 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Downloaded data, checkpoints and generated plots
+/data/
+/img/
+/smac3_output/
+training_data.p
+training_data.p.tmp
+validation_data.p
+validation_data.p.tmp
+validation_data.p.settings
+validation_data.p.settings.tmp
+
+# Packages extracted from the bundled archives
+/smac/
+/runsolver/
+__MACOSX/
+.DS_Store

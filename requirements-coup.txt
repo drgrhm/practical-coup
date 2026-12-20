@@ -1,0 +1,5 @@
+# Versions used for the COUP tests with Python 3.12.
+numpy==2.5.5
+scipy==1.18.1
+ConfigSpace==1.2.2
+xgboost==3.4.1

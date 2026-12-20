@@ -43,7 +43,6 @@ if __name__ == "__main__":
         sys.exit(1)
 
     u_str = u_to_str(args.u)
-    u_fn, u_params = args.u
 
     solver = Solver(args.solver, args.runsolver, seed=args.seed)
 
@@ -82,7 +81,7 @@ if __name__ == "__main__":
     hb = Hyperband(
         solver,
         instances,
-        lambda t: u_fn(t, **u_params),
+        args.u,
         eta=args.eta,
         R=args.R,
         k0=args.k0,

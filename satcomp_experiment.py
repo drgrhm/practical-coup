@@ -1,9 +1,5 @@
 import math
 import numpy as np
-import pandas as pd
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-from scipy import stats
 
 from utils import ecdf, u_satcomp, u_lin, u_step, u_exp, u_to_str, fs, lw, colors, ensure_directory
 
@@ -28,18 +24,30 @@ def solver_color_by_rank(solvers):
 	return solver_color
 
 
+def solve_times(par2_scores):
+	"""An unsolved run misses every observed deadline, including 5000 itself."""
+	return np.where(np.asarray(par2_scores) == 10000, np.inf, par2_scores)
+
+
+def solve_cdf(times):
+	"""Points for a right-continuous empirical CDF through the competition cap."""
+	times = np.asarray(times)
+	x = np.unique(np.r_[0, times[times <= 5000], 5000])
+	return x, np.searchsorted(np.sort(times), x, side="right") / len(times)
+
+
 def u_parc(t, k, c):
-	if t < k:
-		return 1 - t / (c * k)
-	else:
-		return 0
+	return u_satcomp(t, k, c)
 
 
 def u_exp(t, lam):
-	return np.exp(- t * lam)
+	return np.exp(-min(t, 5000) * lam)
 
 
 if __name__ == "__main__":
+	import pandas as pd
+	import matplotlib as mpl
+	import matplotlib.pyplot as plt
 
 	ensure_directory("img/satcomp/cdfs")
 	ensure_directory("img/satcomp/utilities")
@@ -52,7 +60,7 @@ if __name__ == "__main__":
 	par2means = df_raw.mean(axis=0).sort_values()
 	solvers = list(par2means.index)
 
-	df_raw[df_raw == 10000] = 5000 # "uncap" runs: runs that timed out at 5000s were counted as 10000
+	df_raw = df_raw.apply(solve_times)
 
 	print("SATCOMP solver ranking:")
 	for i, s in enumerate(solvers):
@@ -72,8 +80,8 @@ if __name__ == "__main__":
 		linewidth = 2 * (len(cs) - i)
 		msize = 20 * linewidth
 		plt.plot([0, k], [1, 1 - 1 / c], linewidth=linewidth, color=color, zorder=1, label=f"c={c}")
-		plt.scatter([k], [1 - 1 / c], s=msize, facecolors='white', edgecolors=color, zorder=2)
-		plt.scatter([0, k], [1, 0], s=msize, color=color, zorder=2)		
+		plt.scatter([k], [0], s=msize, facecolors='white', edgecolors=color, zorder=2)
+		plt.scatter([0, k], [1, 1 - 1 / c], s=msize, color=color, zorder=2)
 		plt.plot([k, k], [1 - 1 / c, 0], linewidth=linewidth, color=color, linestyle='--', zorder=1)
 	plt.xlim(0, tmax)
 	plt.ylim(-.01, 1.02)
@@ -97,8 +105,8 @@ if __name__ == "__main__":
 		linewidth = (2 * (len(ks) - i))
 		msize = 20 * linewidth
 		plt.plot([0, k], [1, 1 - 1 / c], linewidth=linewidth, color=color, zorder=1, label=f"$\\kappa$={k}")		
-		plt.scatter([0, k], [1, 0], s=msize, color=color, zorder=2)
-		plt.scatter([k], [1 - 1 / c], s=msize, facecolors='white', edgecolors=color, zorder=2)
+		plt.scatter([k], [0], s=msize, facecolors='white', edgecolors=color, zorder=2)
+		plt.scatter([0, k], [1, 1 - 1 / c], s=msize, color=color, zorder=2)
 		plt.plot([k, tmax], [0, 0], linewidth=linewidth, color=color, zorder=1)
 		plt.plot([k, k], [1 - 1 / c, 0], linewidth=linewidth, color=color, linestyle='--', zorder=1)
 	plt.xlim(0, tmax)
@@ -225,8 +233,8 @@ if __name__ == "__main__":
 	ax.set_facecolor('lightgray')
 	plt.grid(which='major', axis='both', color='gray', linestyle='--', linewidth=0.5)
 	for solver in reversed(solvers):
-		plt.step(*ecdf(df_raw[solver].values), color=colormap(solver_color[solver]))
-	plt.step(*ecdf(df_raw[solvers[0]].values), color=colormap(solver_color[solvers[0]]), linewidth=lw['main'])
+		plt.step(*solve_cdf(df_raw[solver].values), where="post", color=colormap(solver_color[solver]))
+	plt.step(*solve_cdf(df_raw[solvers[0]].values), where="post", color=colormap(solver_color[solvers[0]]), linewidth=lw['main'])
 	plt.xlim(-100, 5100)
 	plt.ylim(0, .75)
 	plt.xlabel("t", fontsize=fs['axis'])
@@ -250,8 +258,8 @@ if __name__ == "__main__":
 		fig, ax = plt.subplots()
 		ax.set_facecolor('lightgray')
 		plt.grid(which='major', axis='both', color='gray', linestyle='--', linewidth=0.5)
-		plt.step(*ecdf(df_raw[solvers[0]].values), color=colormap(solver_color[solvers[0]]), linewidth=lw['main'], label=f"Winner")
-		plt.step(*ecdf(df_raw[solver].values), color=colormap(solver_color[solver]), linewidth=lw['main'], label=f"Rank {si+2}")
+		plt.step(*solve_cdf(df_raw[solvers[0]].values), where="post", color=colormap(solver_color[solvers[0]]), linewidth=lw['main'], label=f"Winner")
+		plt.step(*solve_cdf(df_raw[solver].values), where="post", color=colormap(solver_color[solver]), linewidth=lw['main'], label=f"Rank {si+2}")
 		plt.legend(loc='lower right', fontsize=fs['ticks'])
 		plt.xlim(-100, 5100)
 		plt.ylim(0, .75)
@@ -278,7 +286,7 @@ if __name__ == "__main__":
 	####################### utility regret as a function of params #######################
 	
 	scenarios = []
-	scenarios.append(("diffk", "$\\kappa$", np.logspace(0, 3.7, 5000), lambda t, param: u_parc(t, param, 2)))
+	scenarios.append(("diffk", "$\\kappa$", np.geomspace(1, 5000, 5000), lambda t, param: u_parc(t, param, 2)))
 	scenarios.append(("diffc", "c", np.logspace(0, 2, 500), lambda t, param: u_parc(t, 5000, param)))
 	scenarios.append(("exp", "$\\lambda$", np.logspace(-6, 4, 5000), lambda t, param: u_exp(t, param)))
 

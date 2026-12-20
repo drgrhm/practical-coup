@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from solver import Solver
-from utils import parse_u, u_to_str, ensure_directory, safe_save
+from utils import baseline_utility, parse_u, u_to_str, ensure_directory, safe_save
 
 from smac import AlgorithmConfigurationFacade as ACFacade
 from smac import Scenario
@@ -49,7 +49,6 @@ if __name__ == "__main__":
     np.random.shuffle(instances)
     
     u_str = u_to_str(args.u)
-    u_fn, u_params = args.u
     print(f"Optimizing utility function {u_str}")
 
     print(f"Running SMAC with max cutoff time {args.max_solver_time}")
@@ -58,7 +57,7 @@ if __name__ == "__main__":
 
     with open(f"data/{args.runid}/args.txt", 'w') as file: # save args used for this run 
         file.write(str(sys.argv)) # human readable 
-    pickle.dump(args, open(f"data/{args.runid}/args.p", 'wb')) # pickle
+    safe_save(args, f"data/{args.runid}/args.p")
 
     if args.instancefeatures is None:
         instance_features = dict([(inst, [i]) for i, inst in enumerate(instances)])
@@ -110,7 +109,7 @@ if __name__ == "__main__":
         safe_save(data, training_savepath)
 
         # do the next run
-        t = solver.dorun(config, instance, seed, args.max_solver_time)
+        t, completed = solver.run_capped(config, instance, seed, args.max_solver_time)
         total_cpu_time += t
 
         print(f"\nSMAC: total_cpu_time={total_cpu_time:.3f} of max_cpu_time={args.max_cpu_time}, incumbent={incumbent} \n")
@@ -118,7 +117,7 @@ if __name__ == "__main__":
         if total_cpu_time > args.max_cpu_time:
             raise KeyboardInterrupt
 
-        return 1 - u_fn(t, **u_params)
+        return 1 - baseline_utility(args.u, t, completed)
 
 
     if args.load_start_config_from_file:

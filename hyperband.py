@@ -4,6 +4,8 @@ import time
 import pickle
 import numpy as np
 
+from utils import baseline_utility
+
 
 class Hyperband:
     """Hyperband: A Novel Bandit-Based Approach to Hyperparameter Optimization.
@@ -19,9 +21,9 @@ class Hyperband:
 
     Parameters
     ----------
-    solver       : Solver object (provides configspace and dorun)
+    solver       : Solver object (provides configspace and run_capped)
     instances    : list of instance file paths
-    u            : utility function u(runtime) -> [0, 1]
+    u            : (function, parameters) from parse_u, or a unary utility function
     eta          : elimination rate (paper default: 3)
     R            : maximum captime; largest per-run budget
     k0           : minimum captime (smallest per-run budget)
@@ -108,16 +110,16 @@ class Hyperband:
         instance = self.instances[np.random.randint(len(self.instances))]
 
         seed = np.random.randint(0, self.maxseed)
-        t = self.solver.dorun(config, instance, seed, self.k0)
+        t, completed = self.solver.run_capped(config, instance, seed, self.k0)
 
         run_idx = len(self.configs[config_id]['runtimes'])
         self.configs[config_id]['runtimes'][run_idx] = t
-        if t < self.k0:
+        if completed:
             self.configs[config_id]['completed'][run_idx] = t
 
         self.total_cpu_time += t
         self.n_total_runs += 1
-        return t
+        return t, completed
 
     def _update_incumbent(self, config_id, utility):
         if utility > self.incumbent_utility:
@@ -172,9 +174,9 @@ class Hyperband:
                             or self.wallclock_time >= max_wallclock_time):
                         return True  # budget exhausted
 
-                    t = self._run(cid)
+                    t, completed = self._run(cid)
                     config_time += t
-                    run_utilities.append(self.u(t))
+                    run_utilities.append(baseline_utility(self.u, t, completed))
 
                 self._update_incumbent(cid, np.mean(run_utilities))
 

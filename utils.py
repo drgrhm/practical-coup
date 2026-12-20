@@ -2,6 +2,7 @@ import os
 import math
 import pickle
 import numpy as np
+from pathlib import Path
 
 
 colors = ['#377eb8', '#ff7f00', '#4daf4a', '#f781bf', '#a65628', '#984ea3', '#999999', '#e41a1c', '#dede00']
@@ -31,7 +32,7 @@ day_in_s = 60 * 60 * 24
 ################# utility functions #################
 
 def u_satcomp(t, T, c):
-    if t < T:
+    if t <= T:
         return 1 - t / T / c
     else:
         return 0
@@ -86,7 +87,7 @@ def u_backward(t, k0, k1, a):
         return 0
 
 def u_step(t, k0):
-    if t < k0:
+    if t <= k0:
         return 1
     else:
         return 0
@@ -124,6 +125,29 @@ utility_function_by_name = {
     'u_lin': u_lin,
     'u_geometric': u_geometric,
 }
+
+
+def baseline_utility(utility, t, completed):
+    """SMAC and Hyperband train on capped times, with deadlines inclusive.
+
+    An unfinished run has true runtime strictly greater than t. If t is
+    exactly the deadline, it therefore earns zero step or PAR utility.
+    Continuous training utilities retain their value at the observed cap.
+    """
+    if callable(utility):
+        # Hyperband also accepts an arbitrary unary function. With no explicit
+        # deadline, inspect its value immediately to the right of the cap.
+        if not completed and utility(math.nextafter(t, math.inf)) == 0:
+            return 0.0
+        return utility(t)
+
+    fn, params = utility
+    if not completed:
+        if fn is u_step and t == params['k0']:
+            return 0.0
+        if fn is u_satcomp and t == params['T']:
+            return 0.0
+    return fn(t, **params)
 
 
 def u_to_str(utility_function):
@@ -182,6 +206,33 @@ def choose_max(main_array, secondary_array):
     choice_array[main_array == main_array.max()] = secondary_array[main_array == main_array.max()]
     return np.flatnonzero(choice_array == choice_array.max())[0]
     # return np.random.choice(np.flatnonzero(choice_array == choice_array.max()))
+
+
+def config_key(config, solver_name=None):
+    """Key for proposal exclusion only. Leave the sampling distribution intact."""
+    values = dict(config)
+    if solver_name == 'lingeling' and values.get('plain') == 1:
+        # In CSSC14 --plain=1 resets these earlier flags. Later flags,
+        # including --probe, still take effect in Solver.config_string order.
+        for name in ('block', 'cce', 'decompose', 'elim', 'gauss', 'locs'):
+            values.pop(name, None)
+    elif solver_name == 'glucose_static':
+        # The ACLib space samples real values, but Glucose-Syrup parses
+        # these positive options as integers, ignoring the fractional part.
+        for name in ('-lower-block-restart', '-good-cl-thresh', '-freq-inc-var-decay'):
+            if name in values:
+                values[name] = int(values[name])
+    return tuple(sorted(values.items()))
+
+
+def load_start_config(path, solver_name, instancedir):
+    """Return the start stored for a solver and an instance set.
+
+    The key is the solver's name and the name of the instance directory,
+    written with or without a trailing slash.
+    """
+    with open(path, 'rb') as file:
+        return pickle.load(file)[solver_name, Path(instancedir).name]
 
 
 def random_seed(n=None, imax=1e8):

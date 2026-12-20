@@ -1,10 +1,39 @@
+import hashlib
 import math
+import os
+import re
+import shlex
+import shutil
 import subprocess
+import sys
+import time
 import numpy as np
-from copy import copy, deepcopy
+from copy import copy
+from pathlib import Path
 from scipy.stats import truncnorm
 
-from ConfigSpace import ConfigurationSpace, Categorical, Float, Integer, InCondition, AndConjunction, Configuration
+from ConfigSpace import ConfigurationSpace, Categorical, Float, Integer, InCondition
+
+from utils import config_key
+
+
+def _digest(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _executable_digest(command):
+    # Match subprocess lookup for both explicit paths and bare commands.
+    path = command if os.path.dirname(command) else shutil.which(command)
+    if not path:
+        raise FileNotFoundError(f"Cannot locate executable {command!r} on PATH")
+    return _digest(path)
+
+
+def input_identity(solver, instances):
+    """Custom in-memory solvers may supply their own stable input identity."""
+    identify = getattr(solver, "input_identity", None)
+    return identify(instances) if identify is not None else None
 
 
 # class SyntheticConfigurationSpace(ConfigurationSpace):
@@ -78,12 +107,50 @@ from ConfigSpace import ConfigurationSpace, Categorical, Float, Integer, InCondi
 
 
 
+class FailedRun(RuntimeError):
+    """The solver returned without a verdict or timeout, with a valid CPU time."""
+
+    def __init__(self, message, runtime):
+        super().__init__(message)
+        self.runtime = runtime
+
+
+def for_coup(solver):
+    """Opt in to COUP's solver protocol without changing a shared solver object."""
+    if isinstance(solver, Solver) and not solver.coup:
+        solver = copy(solver)
+        solver.coup = True
+    return solver
+
+
+MAX_ATTEMPTS = 3
+
+
+def run_with_retries(solver, config, instance, seed, cap, *, on_failure=None,
+                     previous_failures=0):
+    """Return None only when all attempts on the same draw ended without a verdict."""
+    for _ in range(previous_failures, MAX_ATTEMPTS):
+        started = time.monotonic()
+        try:
+            return solver.run_capped(config, instance, seed, cap)
+        except FailedRun as error:
+            if on_failure is not None:
+                on_failure(error.runtime, time.monotonic() - started)
+    return None
+
+
 class Solver():
     """ Class to hold the parameters of different solvers used"""
-    def __init__(self, solver_path, runsolver, seed=None):
+    def __init__(self, solver_path, runsolver, seed=None, *, coup=False):
         self._path = solver_path
         self._runsolver = runsolver
-        self._name = solver_path.split('/')[-1]
+        self._name = Path(solver_path).name
+        self.coup = coup
+        self.last_cpu_time = None
+        self.failures = 0
+        self.failure_log = None  # optional path, one line per such run
+        self.interrupted = None  # optional callable: is this process stopping?
+        self.terminate_requested = None  # urgent stop during a blocking solver call
 
         inf = 1e8 # the largest parameter vaule to use
         min_float_value = 1e-8 # the smallest float value to use
@@ -119,7 +186,7 @@ class Solver():
             }
             self._parameters = self.construct_parameters()
             self._configspace = ConfigurationSpace(seed=seed)
-            self._configspace.add_hyperparameters(self._parameters)
+            self._configspace.add(self._parameters)
             self._conditions = [
                 InCondition(self._configspace["--sp-rand-phase-dec-freq"], self._configspace["--sp-phase-dec-heur"], [0,1,3,4,5,6]),
                 InCondition(self._configspace["--sp-rand-var-dec-scaling"], self._configspace["--sp-rand-var-dec-freq"], [0.0001, 0.001, 0.005, 0.01, 0.05]),
@@ -131,8 +198,8 @@ class Solver():
                 InCondition(self._configspace["--sp-res-cutoff-lits"], self._configspace["--sp-resolution"], [1, 2]),
                 InCondition(self._configspace["--sp-max-res-runs"], self._configspace["--sp-resolution"], [1, 2]),
             ]
-            self._configspace.add_condition(self._conditions)
-            self._callstring = self._runsolver + " --{4}-limit={3} --delay=0 " + self._path + " {0} --time --dimacs={1} --seed={2}"
+            self._configspace.add(self._conditions)
+            self._solver_args = ("--time", "--dimacs={instance}", "--seed={seed}")
             
         elif self._name == 'cryptominisat':
             self._param_dict = {
@@ -175,13 +242,13 @@ class Solver():
             }
             self._parameters = self.construct_parameters()
             self._configspace = ConfigurationSpace(seed=seed)
-            self._configspace.add_hyperparameters(self._parameters)
+            self._configspace.add(self._parameters)
             self._conditions = [
                 InCondition(self._configspace["--blkrestlen"], self._configspace["--blkrest"], [1]),
                 InCondition(self._configspace["--blkrestmultip"], self._configspace["--blkrest"], [1]),
             ]
-            self._configspace.add_condition(self._conditions)
-            self._callstring = self._runsolver + " --{4}-limit={3} --delay=0 " + self._path + " {0} --random={2} --input={1}"
+            self._configspace.add(self._conditions)
+            self._solver_args = ("--random={seed}", "--input={instance}")
 
         elif self._name == 'lingeling':
             self._param_dict = {
@@ -215,8 +282,8 @@ class Solver():
             }
             self._parameters = self.construct_parameters()
             self._configspace = ConfigurationSpace(seed=seed)
-            self._configspace.add_hyperparameters(self._parameters)
-            self._callstring = self._runsolver + " --{4}-limit={3} --delay=0 " + self._path + " {0} --seed={2} {1}"
+            self._configspace.add(self._parameters)
+            self._solver_args = ("--seed={seed}", "{instance}")
 
         elif self._name == 'glucose_static':
             self._param_dict = {
@@ -260,17 +327,16 @@ class Solver():
             }
             self._parameters = self.construct_parameters()
             self._configspace = ConfigurationSpace(seed=seed)
-            self._configspace.add_hyperparameters(self._parameters)
+            self._configspace.add(self._parameters)
             self._conditions = [
                 InCondition(self._configspace["-luby-factor"], self._configspace["-luby"], ["-luby"]),                
                 InCondition(self._configspace["-co"], self._configspace["-chanseok"], ["-chanseok"]),
             ]
-            self._configspace.add_condition(self._conditions)
-            self._callstring = self._runsolver + " --{4}-limit={3} --delay=0 " + self._path + " {0} -rnd-seed={2} -no-adapt {1}"
+            self._configspace.add(self._conditions)
+            self._solver_args = ("-rnd-seed={seed}", "-no-adapt", "{instance}")
 
         else:
-            print("ERROR: unrecognized solver: {}".format(self._name))
-            exit()    
+            raise ValueError(f"Unrecognized solver: {self._name}")
 
 
     @property
@@ -280,6 +346,14 @@ class Solver():
     @property
     def configspace(self):
         return self._configspace
+
+    def input_identity(self, instances):
+        """Bind a run to file contents even if an executable or CNF is replaced."""
+        return {
+            'solver_sha256': _executable_digest(self._path),
+            'runsolver_sha256': _executable_digest(self._runsolver),
+            'instance_sha256': tuple(_digest(path) for path in instances),
+        }
         
     
     def config_string(self, config):
@@ -293,7 +367,9 @@ class Solver():
                 arguments.append(k + "=" + str(v))
             arguments.append("--printsol=0") # suppress printing the solution
         elif self._name == 'lingeling':
-            for k, v in config.items():
+            # CSSC14 applies --plain when it parses it. Keep ConfigSpace's
+            # alphabetical order even for a start supplied as a mapping.
+            for k, v in (sorted(config.items()) if self.coup else config.items()):
                 arguments.append("--" + k + "=" + str(v))
         elif self._name == 'glucose_static':
             for k, v in config.items():
@@ -302,31 +378,147 @@ class Solver():
                 else:
                     arguments.append(k + "=" + str(v))
         return " ".join(arguments)
-    
 
+    def _command(self, config, instance, seed, captime, timemode):
+        # Glucose requires a positive double. Give logical seed zero its
+        # own value instead of colliding with any positive integer seed.
+        if self._name == 'glucose_static' and seed == 0:
+            seed = 0.5
+        # The bundled runsolver parses its limits as integers. Round upwards
+        # there and apply the requested cap to the actual measured time.
+        return [
+            self._runsolver, f"--{timemode}-limit={math.ceil(captime)}", "--delay=0",
+            self._path, *self.config_string(config).split(),
+            *(arg.format(instance=instance, seed=seed) for arg in self._solver_args),
+        ]
 
-    def dorun(self, config, instance, seed, captime, timemode="cpu"):       
-        command = self._callstring.format(self.config_string(config), instance, seed, captime, timemode).split(" ")
+    def _invoke(self, command):
+        """Forward a batch-only SIGTERM to this runsolver, outside the signal handler."""
+        if self.terminate_requested is None:
+            return subprocess.run(command, capture_output=True, check=True)
+        if self.terminate_requested():
+            raise RuntimeError("Interrupted before starting runsolver")
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            while not self.terminate_requested():
+                try:
+                    out, err = child.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                result = subprocess.CompletedProcess(command, child.returncode, out, err)
+                result.check_returncode()
+                return result
 
-        proc = subprocess.run(command, capture_output=True) # run the command
-
-        if proc.stdout.find(b"Maximum CPU time exceeded") >= 0: # runsolver will print this if it times out
-            return captime
-        elif proc.stdout.find(b"SATISFIABLE") < 0 and proc.stdout.find(b"UNSATISFIABLE") < 0: # something went wrong with the solver
-            print(f"SOMETHING WENT WRONG executing run with command:")
-            print(" ".join(command))
-        else:
+            # The bundled runsolver forwards TERM to its solver in a separate
+            # process group. Leave time for a checkpoint before Slurm's KILL.
+            child.terminate()
             try:
-                s1 = proc.stdout.split(b"Real time (s): ")[-1]
-                s2 = s1.split(b"CPU time (s): ")[1]
-                # wall_time = float(s1.split(b"\n")[0])
-                cpu_time = float(s2.split(b"\n")[0])                
-                return min(cpu_time, captime - 1e-8) # make sure returned time is less than captime
-            except IndexError:
-                print(f"SOMETHING WENT WRONG parsing with command:")
-                print(" ".join(command))
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+            # The context manager closes the pipes and reaps the wrapper.
+            # Never interpret its shutdown output as a solver observation.
+            raise RuntimeError("Interrupted while waiting for runsolver")
 
-    
+    def execute(self, config, instance, seed, captime, timemode="cpu"):
+        """Run once and classify the outcome, without deciding what it means.
+
+        Return ('solved', T, verdict), ('timeout', None, None) or
+        ('failed', T, how the solver ended). Raise if runsolver fails or
+        its report is malformed.
+        """
+        if not math.isfinite(captime) or captime <= 0:
+            raise ValueError("captime must be positive and finite")
+        if timemode not in ("cpu", "wall-clock"):
+            raise ValueError("timemode must be 'cpu' or 'wall-clock'")
+
+        command = self._command(config, instance, seed, captime, timemode)
+        output = self._invoke(command).stdout
+        label = b"CPU" if timemode == "cpu" else b"Real"
+        times = re.findall(rb"(?m)^" + label + rb" time \(s\):[ \t]*(\S+)", output)
+        try:
+            runtime = float(times[-1])
+        except (IndexError, ValueError) as exc:
+            raise RuntimeError(f"Malformed runsolver timing report for {instance}") from exc
+        if not math.isfinite(runtime) or runtime < 0:
+            raise RuntimeError(f"Invalid runsolver time {runtime} for {instance}")
+        self.last_cpu_time = runtime
+        # A limit notice alone can be a truncated report. A complete timeout
+        # takes priority over SIGKILL/SIGTERM issued by runsolver itself.
+        if re.search(rb"(?m)^Maximum (?:CPU|wall clock) time exceeded\b", output):
+            return 'timeout', None, None
+        verdicts = set(re.findall(rb"(?m)^[ \t]*(?:s[ \t]+)?((?:UN)?SATISFIABLE)[ \t\r]*$", output))
+        if len(verdicts) > 1:
+            raise RuntimeError(f"Contradictory solver verdicts for {instance}")
+        if verdicts:
+            return 'solved', runtime, verdicts.pop().decode()
+        ended = re.findall(rb"(?m)^Child (?:status: \d+|ended because it received signal \d+ \(\w+\))",
+                           output)
+        if not ended:
+            raise RuntimeError(f"Incomplete runsolver report for {instance}")
+        ending = ended[-1].decode()
+        # Without a limit notice these can indicate a failed exec, an OOM
+        # kill or a scheduler signal. A successful control cannot rule it out.
+        if ending in ('Child status: 126', 'Child status: 127'):
+            raise RuntimeError(f"Check the solver executable ({ending}): {shlex.join(map(str, command))}")
+        if any(f"({sig})" in ending for sig in
+               ('SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGKILL', 'SIGUSR1', 'SIGUSR2')):
+            raise RuntimeError(f"Interrupted solver run ({ending}): {shlex.join(map(str, command))}")
+        return 'failed', runtime, ending
+
+    def run_capped(self, config, instance, seed, captime, timemode="cpu"):
+        """Return (min(T, captime), T <= captime) using runsolver's timing report."""
+        if self.coup:
+            return self._coup_attempt(config, instance, seed, captime, timemode)
+
+        if not math.isfinite(captime) or captime <= 0:
+            raise ValueError("captime must be positive and finite")
+        if timemode not in ("cpu", "wall-clock"):
+            raise ValueError("timemode must be 'cpu' or 'wall-clock'")
+
+        # The bundled runsolver parses its limits as integers. Round upwards
+        # there and apply the requested cap to the actual measured time below.
+        command = [
+            self._runsolver, f"--{timemode}-limit={math.ceil(captime)}", "--delay=0",
+            self._path, *self.config_string(config).split(),
+            *(arg.format(instance=instance, seed=seed) for arg in self._solver_args),
+        ]
+        output = subprocess.run(command, capture_output=True, check=True).stdout
+        if b"Maximum CPU time exceeded" in output or b"Maximum wall clock time exceeded" in output:
+            return captime, False
+
+        if not re.search(rb"(?m)^\s*(?:s\s+)?(?:UN)?SATISFIABLE\s*$", output):
+            raise RuntimeError(f"No SAT solver result for {self.name} on {instance}")
+        label = b"CPU" if timemode == "cpu" else b"Real"
+        times = re.findall(rb"(?m)^" + label + rb" time \(s\):[ \t]*(\S+)", output)
+        try:
+            runtime = float(times[-1])
+        except (IndexError, ValueError) as exc:
+            raise RuntimeError(f"Malformed runsolver timing report for {instance}") from exc
+        if not math.isfinite(runtime) or runtime < 0:
+            raise RuntimeError(f"Invalid runsolver time {runtime} for {instance}")
+        return min(runtime, captime), runtime <= captime
+
+    def _coup_attempt(self, config, instance, seed, captime, timemode):
+        status, runtime, detail = self.execute(config, instance, seed, captime, timemode)
+        if status == 'solved':
+            return min(runtime, captime), runtime <= captime
+        if status == 'timeout':
+            return captime, False
+
+        command = shlex.join(map(str, self._command(config, instance, seed, captime, timemode)))
+        if self.interrupted is not None and self.interrupted():
+            raise RuntimeError(f"Interrupted solver run ({detail}): {command}")
+        self.failures += 1
+        message = f"No verdict ({detail}, {runtime:g} s), no observation: {command}"
+        print(message, file=sys.stderr, flush=True)
+        if self.failure_log is not None:
+            with open(self.failure_log, 'a', encoding='utf-8') as log:
+                log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        raise FailedRun(message, runtime)
+
+    def dorun(self, config, instance, seed, captime, timemode="cpu"):
+        """Numeric capped runtime for callers that do not use completion flags."""
+        return self.run_capped(config, instance, seed, captime, timemode)[0]
 
     def construct_parameters(self):
         """ Build list of parameter objects from dict """
@@ -339,104 +531,44 @@ class Solver():
             params.append(parameter)
         return params
 
+    def sample_best_neighbour(self, config, model, rng=None, exclude=()):
+        """Score one-parameter neighbours by their ensemble mean (Section 3.6).
 
-
-    def sample_best_neighbour(self, config, model):
-
-        """ from SMAC paper: "including the set of all configurations that differ in the value of exactly one discrete parameter, 
-        as well as four random neighbours for each numerical parameter" """
-
-        best_val_so_far = -1
-        best_neighbour_so_far = None
-
+        Neighbours whose config_key is in exclude do not compete.
+        """
+        if rng is None:
+            rng = np.random.default_rng()
+        neighbours = []
         for hp in config:
-
-            param_type = self._param_dict[hp]['type']
-
-            if param_type is Categorical:
-                param_values = copy(self._param_dict[hp]['set'])
-                param_values.remove(config[hp])
-            
-            elif param_type is Integer:
-                upper = self._param_dict[hp]['upper']
-                lower = self._param_dict[hp]['lower']
-                is_log = self._param_dict[hp]['log']
-
-                if upper - lower > 200: # If there are more than 200 possible values, sample as for floats 
-                    
-                    if is_log:
-                        up = math.log(upper)
-                        lo = math.log(lower)
-                        mu = math.log(config[hp])
-                    else:
-                        up = upper
-                        lo = lower
-                        mu = config[hp]
-                    
-                    num_neighbours = 4 # as per SMAC
-                    stdev = 0.2 * (up - lo)  # as per SMAC
-                    a = (lo - mu) / stdev
-                    b = (up - mu) / stdev
-
-                    param_values = truncnorm.rvs(a, b, loc=mu, scale=stdev, size=num_neighbours)
-                    if is_log:
-                        param_values = [round(math.exp(v)) for v in param_values] # round back to integer 
-                    else:
-                        param_values = [round(v) for v in param_values] # round back to integer 
-                    param_values = [min(v, upper) for v in param_values] # ensure within valid limits
-                    param_values = [max(v, lower) for v in param_values] # ensure within valid limits
-
-                else:
-                    param_values = list(range(lower, upper + 1))
-                    param_values.remove(config[hp])
-
-            elif param_type is Float:
-                upper = self._param_dict[hp]['upper']
-                lower = self._param_dict[hp]['lower']
-                is_log = self._param_dict[hp]['log']
-                
-                if is_log:
-                    up = math.log(upper)
-                    lo = math.log(lower)
-                    mu = math.log(config[hp])
-                else:
-                    up = upper
-                    lo = lower
-                    mu = config[hp]
-
-                num_neighbours = 4 # as per SMAC
-                stdev = 0.2 * (up - lo)  # as per SMAC
-                a = (lo - mu) / stdev
-                b = (up - mu) / stdev
-
-                param_values = truncnorm.rvs(a, b, loc=mu, scale=stdev, size=num_neighbours)
-                if is_log:
-                    param_values = [math.exp(v) for v in param_values]
-
+            param = self._param_dict[hp]
+            kind = param["type"]
+            if kind is Categorical:
+                values = param["set"]
+            elif kind is Integer and param["upper"] - param["lower"] <= 200:
+                values = range(param["lower"], param["upper"] + 1)
             else:
-                print(f"ERROR: Param type {param_type} not recognized")
-                exit()
+                lo, hi, centre = param["lower"], param["upper"], config[hp]
+                if param["log"]:
+                    lo, hi, centre = map(math.log, (lo, hi, centre))
+                std = 0.2 * (hi - lo)
+                values = truncnorm.rvs(
+                    (lo - centre) / std, (hi - centre) / std,
+                    loc=centre, scale=std, size=4, random_state=rng,
+                )
+                if param["log"]:
+                    values = np.exp(values)
+                if kind is Integer:
+                    values = [round(x) for x in values]
 
-            for val in param_values: # take one neighbour step in each parameter dimension 
-                new_config = deepcopy(config)
-                new_config[hp] = val
-                
-                y_hat = model.predict(new_config)
+            for value in values:
+                if value == config[hp]:
+                    continue
+                # ConfigSpace copies the vector and updates active children on assignment.
+                neighbour = copy(config)
+                neighbour[hp] = value
+                if not exclude or config_key(neighbour, self.name) not in exclude:
+                    neighbours.append(neighbour)
 
-                if y_hat > best_val_so_far: # keep the one that is predicted to be best 
-                    best_neighbour_so_far = new_config
-                    best_val_so_far = y_hat
-            
-        return best_neighbour_so_far
-
-
-
-
-
-
-
-
-
-
-
-
+        if not neighbours:
+            return None
+        return neighbours[np.argmax(model.predict(neighbours))]
